@@ -39,16 +39,23 @@ function workOlid(book:CoverBook){
  const workId=book.id?.startsWith('openlibrary:')?book.id.split(':')[1]:'';
  return workId?/^OL\d+W$/i.test(workId)?workId:`OL${workId}W`:'';
 }
-export function coverSource(book:CoverBook,size:CoverSize='M'):CoverSource|null{
- if(book.coverUrl){
-  const parsed=parseOpenLibraryUrl(book.coverUrl);
-  if(parsed)return openLibrarySource(parsed.kind,parsed.value,size);
-  return {src:book.coverUrl,srcSet:`${book.coverUrl} 1x`};
- }
- if(book.coverId!==undefined&&book.coverId!==null&&book.coverId!=='')return openLibrarySource('id',String(book.coverId),size);
- if(book.olid)return openLibrarySource('olid',book.olid,size);
- if(book.isbn)return openLibrarySource('isbn',book.isbn,size);
- const olid=workOlid(book);
- if(olid)return openLibrarySource('olid',olid,size);
- return null;
+export function coverSources(book:CoverBook,size:CoverSize='M'):CoverSource[]{
+  const candidates:Array<{kind:'id'|'olid'|'isbn';value:string}|{src:string}>=[];
+  if(book.coverUrl){
+   const parsed=parseOpenLibraryUrl(book.coverUrl);
+   if(parsed)candidates.push(parsed);else candidates.push({src:book.coverUrl});
+  }
+  if(book.coverId!==undefined&&book.coverId!==null&&book.coverId!=='')candidates.push({kind:'id',value:String(book.coverId)});
+  const work=workOlid(book),olid=book.olid||work;
+  if(olid)candidates.push({kind:'olid',value:olid});
+  if(book.isbn)candidates.push({kind:'isbn',value:book.isbn});
+  if(work&&olid!==work)candidates.push({kind:'olid',value:work});
+  const seen=new Set<string>(),sources:CoverSource[]=[];
+  for(const candidate of candidates){
+   const source='src'in candidate?{src:candidate.src,srcSet:`${candidate.src} 1x`}:openLibrarySource(candidate.kind,candidate.value,size);
+   if(seen.has(source.src))continue;
+   seen.add(source.src);sources.push(source);
+  }
+  return sources;
 }
+export function coverSource(book:CoverBook,size:CoverSize='M'):CoverSource|null{return coverSources(book,size)[0]||null}

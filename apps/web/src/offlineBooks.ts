@@ -20,9 +20,11 @@ export async function listOfflineBooks(){
 }
 
 export async function saveOfflineBook(record:OfflineBookRecord){
- await offlineSetStrict(bookKey(record.book.id),record);
- const ids=await offlineGet<string[]>(INDEX_KEY)||[];
- if(!ids.includes(record.book.id))await offlineSetStrict(INDEX_KEY,[...ids,record.book.id]);
+  const metadata:any={...record};
+  delete metadata.text;delete metadata.bytes;
+  await offlineSetStrict(bookKey(record.book.id),metadata);
+  const ids=await offlineGet<string[]>(INDEX_KEY)||[];
+  if(!ids.includes(record.book.id))await offlineSetStrict(INDEX_KEY,[...ids,record.book.id]);
 }
 
 export async function deleteOfflineBook(id:string){

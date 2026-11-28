@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';import{createRoot}from'react-dom/client';import{BookOpen,Compass,Heart,House,Library,UserRound,Search,Sun,Moon,ArrowLeft,Bookmark,Settings,LogOut,ExternalLink,Languages,Type,Volume2,Play,Pause,Square,ChevronLeft,ChevronRight,Plus,ShieldCheck,Eye,EyeOff}from'lucide-react';import './style.css';import{offlineGet,offlineSet,offlineDelete,offlineSetStrict}from'./offline';import{getOfflineBook,listOfflineBooks,saveOfflineBook,type OfflineBookRecord}from'./offlineBooks';import{App as CapacitorApp}from'@capacitor/app';import{Capacitor}from'@capacitor/core';import{TextToSpeech}from'@capacitor-community/text-to-speech';import{checkForAppUpdate,consumeUpdateAnnouncement,formatAppDateTime,installNativeUpdate,notifyAppUpdate,InstalledAppInfo,PublishedAppUpdate}from'./app-update';import{getSessionToken,setSessionToken}from'./auth-storage';import{coverPalette,coverSource,type CoverSize}from'./covers';
+import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';import{createRoot}from'react-dom/client';import{BookOpen,Compass,Heart,House,Library,UserRound,Search,Sun,Moon,ArrowLeft,Bookmark,Settings,LogOut,ExternalLink,Languages,Type,Volume2,Play,Pause,Square,ChevronLeft,ChevronRight,Plus,ShieldCheck,Eye,EyeOff}from'lucide-react';import './style.css';import{offlineGet,offlineSet,offlineDelete,offlineSetStrict}from'./offline';import{getOfflineBook,listOfflineBooks,saveOfflineBook,type OfflineBookRecord}from'./offlineBooks';import{App as CapacitorApp}from'@capacitor/app';import{Capacitor}from'@capacitor/core';import{TextToSpeech}from'@capacitor-community/text-to-speech';import{checkForAppUpdate,consumeUpdateAnnouncement,formatAppDateTime,hydrateUpdateStorage,installNativeUpdate,notifyAppUpdate,persistUpdateStorage,InstalledAppInfo,PublishedAppUpdate}from'./app-update';import{getSessionToken,setSessionToken}from'./auth-storage';import{coverPalette,coverSources,coverSource,type CoverSize}from'./covers';
 type Format={type:string;url:string};type Book={id:string;source:string;sourceUrl:string;title:string;authors:string;description?:string;coverUrl?:string;coverId?:number|string;olid?:string;isbn?:string;language:string;year?:number;license:string;rightsBasis:string;countryRestrictions:string;attribution:string;formats:Format[];categories?:string[]};type Shelf={slug:string;title:string;topic:string;language:string;books:Book[];stale:boolean};type User={id:string;email:string;role:string};type VoiceMode='natural'|'story'|'calm'|'normal';type VoiceOption={id:string;name:string;language:string;locale:string;gender:string;provider:'device'|'azure'|'native';uri?:string};type VoiceConfig={provider:'device'|'azure';voices:VoiceOption[];message?:string};type NarrationCue={kind:string;style:string;degree:number;rate:number;pitch:number;volume:number;pause:number};type SpeechUnit={text:string;pause:number;cue:NarrationCue};type TtsVoice={default:boolean;lang:string;localService:boolean;name:string;voiceURI:string};type SpeechQueue={mode:'browser'|'azure'|'native'|'tts';units:SpeechUnit[];index:number;locale:string;language:string;rate:number;voiceMode:VoiceMode;voiceId:string;voiceName:string;voice?:SpeechSynthesisVoice;active:boolean;paused:boolean;gapTimer?:ReturnType<typeof setTimeout>;speechWatchdog?:number;abortController?:AbortController;utterance?:SpeechSynthesisUtterance;player?:HTMLAudioElement;audio?:HTMLAudioElement;objectUrl?:string;speechRetried?:boolean;voiceErrorShown?:boolean};
 const TRANSLATION_LANGUAGES=[{code:'ta',label:'தமிழ்'},{code:'en',label:'English'},{code:'hi',label:'हिन्दी'},{code:'ml',label:'മലയാളം'},{code:'te',label:'తెలుగు'},{code:'kn',label:'ಕನ್ನಡ'},{code:'bn',label:'বাংলা'},{code:'mr',label:'मराठी'},{code:'gu',label:'ગુજરાતી'},{code:'pa',label:'ਪੰਜਾਬੀ'},{code:'ur',label:'اردو'},{code:'fr',label:'Français'},{code:'de',label:'Deutsch'},{code:'es',label:'Español'},{code:'it',label:'Italiano'},{code:'pt',label:'Português'},{code:'ru',label:'Русский'},{code:'ja',label:'日本語'},{code:'ko',label:'한국어'},{code:'zh-CN',label:'简体中文'},{code:'zh-TW',label:'繁體中文'},{code:'ar',label:'العربية'},{code:'th',label:'ไทย'},{code:'vi',label:'Tiếng Việt'},{code:'id',label:'Indonesia'},{code:'tr',label:'Türkçe'},{code:'nl',label:'Nederlands'},{code:'pl',label:'Polski'},{code:'sv',label:'Svenska'},{code:'fi',label:'Suomi'}];
 const PRODUCTION_API='https://book-for-aslin.onrender.com/api';const MAX_OFFLINE_TEXT=4*1024*1024,MAX_OFFLINE_EPUB=80*1024*1024,MAX_OFFLINE_PDF=50*1024*1024,MAX_ALL_BOOK_PAGES=20,MAX_ALL_BOOKS=600;
@@ -51,46 +51,54 @@ function narrationCue(text:string,mode:VoiceMode,rate=1,context=''):NarrationCue
 function scriptLanguage(value:string,fallback:string){const fromMetadata=languageCode(fallback);if(/[\u0B80-\u0BFF]/u.test(value))return'ta';if(/[\u0900-\u097F]/u.test(value))return fromMetadata==='mr'?'mr':'hi';if(/[\u0A00-\u0A7F]/u.test(value))return'pa';if(/[\u0980-\u09FF]/u.test(value))return'bn';if(/[\u0D00-\u0D7F]/u.test(value))return'ml';if(/[\u0C00-\u0C7F]/u.test(value))return fromMetadata==='kn'?'kn':'te';if(/[\u0600-\u06FF]/u.test(value))return fromMetadata==='ur'?'ur':'ar';if(/[\u3040-\u30FF\u4E00-\u9FFF]/u.test(value))return fromMetadata==='ja'?'ja':fromMetadata==='ko'?'ko':fromMetadata.startsWith('zh')?fromMetadata:'ja';return fromMetadata||'en'}
 function originalLanguage(book:Book,sample=''){return languageCode(book.language)||scriptLanguage(sample,languageCode(book.language)||'en')||'en'}
 function speechUnits(value:string,maxLength=360,mode:VoiceMode='natural',rate=1):SpeechUnit[]{const paragraphs=value.replace(/\r/g,'').split(/\n\s*\n+/).map(part=>part.trim()).filter(Boolean);const source=paragraphs.length?paragraphs:[value.trim()];const units:SpeechUnit[]=[];source.forEach((paragraph,paragraphIndex)=>{const sentences=paragraph.split(/(?<=[.!?।！？…])\s+|\n+/u).map(part=>part.trim()).filter(Boolean);sentences.forEach((sentence,sentenceIndex)=>{const cue=narrationCue(sentence,mode,rate,`${sentences[sentenceIndex-1]||''} ${sentences[sentenceIndex+1]||''}`);if(cue.kind==='dialogue')cue.pitch=Math.round((cue.pitch+(sentenceIndex%2?-.03:.03))*100)/100;let remaining=sentence;while(remaining.length>maxLength){let cut=remaining.lastIndexOf(';',maxLength);if(cut<100)cut=remaining.lastIndexOf(',',maxLength);if(cut<100)cut=remaining.lastIndexOf(' ',maxLength);if(cut<100)cut=maxLength;const part=remaining.slice(0,cut+1).trim();if(part){const pause=/[,،，、;；]$/.test(part)?150:260;units.push({text:part,pause,cue:{...cue,pause}})}remaining=remaining.slice(cut+1).trim()}if(remaining){const pause=sentenceIndex===sentences.length-1?(paragraphIndex===source.length-1?cue.pause:Math.max(cue.pause,560)):cue.pause;units.push({text:remaining,pause,cue:{...cue,pause}})}})});return units.filter(unit=>!!unit.text&&/[\p{L}\p{N}]/u.test(unit.text))}
-function App(){const [authChecking,setAuthChecking]=useState(true),[showUpdatePrompt,setShowUpdatePrompt]=useState(false),[updatedNotice,setUpdatedNotice]=useState('');const [showPassword,setShowPassword]=useState(false);const [user,setUser]=useState<User|null>(null),[tab,setTab]=useState('Home'),[query,setQuery]=useState(''),[books,setBooks]=useState<Book[]>([]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[statusMessage,setStatusMessage]=useState(''),[selected,setSelected]=useState<Book|null>(null),[detailReady,setDetailReady]=useState(false),[favoriteIds,setFavoriteIds]=useState<Set<string>>(new Set()),[savedIds,setSavedIds]=useState<Set<string>>(new Set()),[libraryBooks,setLibraryBooks]=useState<Book[]>([]),[pageNum,setPageNum]=useState(1),[hasMore,setHasMore]=useState(false),[catalogTotal,setCatalogTotal]=useState(0),[reader,setReader]=useState<Book|null>(null),[dark,setDark]=useState(false),[welcome,setWelcome]=useState(true),[email,setEmail]=useState(''),[password,setPassword]=useState(''),[loginError,setLoginError]=useState(''),[language,setLanguage]=useState('all'),[fontSize,setFontSize]=useState(18),[translation,setTranslation]=useState(''),[translated,setTranslated]=useState(''),[appUpdateAvailable,setAppUpdateAvailable]=useState(false),[appUpdateInfo,setAppUpdateInfo]=useState<PublishedAppUpdate|null>(null),[installedAppInfo,setInstalledAppInfo]=useState<InstalledAppInfo|null>(null),[lastCheckedAt,setLastCheckedAt]=useState<Date|null>(null),[updateChecking,setUpdateChecking]=useState(false),[updateMessage,setUpdateMessage]=useState(''),[selectedCategory,setSelectedCategory]=useState('All'),[learnerOnly,setLearnerOnly]=useState(false),[offlineMode,setOfflineMode]=useState(false),[downloadedIds,setDownloadedIds]=useState<Set<string>>(new Set()),[downloadingIds,setDownloadingIds]=useState<Set<string>>(new Set()),[downloadMessage,setDownloadMessage]=useState(''),[discoveryTopic,setDiscoveryTopic]=useState(''),[discoverySort,setDiscoverySort]=useState('new'),[shelves,setShelves]=useState<Shelf[]>([]),[shelvesLoading,setShelvesLoading]=useState(false);const [searchSuggestions,setSearchSuggestions]=useState<Book[]>([]),[suggestionLoading,setSuggestionLoading]=useState(false),[suggestionsOpen,setSuggestionsOpen]=useState(false);const settingsReady=useRef(false),catalogRequest=useRef(0),suggestionRequest=useRef(0),learnerSavedBooks=useRef<Book[]|null>(null);
+function App(){const [authChecking,setAuthChecking]=useState(true),[showUpdatePrompt,setShowUpdatePrompt]=useState(false),[updatedNotice,setUpdatedNotice]=useState('');const [showPassword,setShowPassword]=useState(false);const [user,setUser]=useState<User|null>(null),[tab,setTab]=useState('Home'),[query,setQuery]=useState(''),[books,setBooks]=useState<Book[]>([]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[statusMessage,setStatusMessage]=useState(''),[selected,setSelected]=useState<Book|null>(null),[detailReady,setDetailReady]=useState(false),[favoriteIds,setFavoriteIds]=useState<Set<string>>(new Set()),[savedIds,setSavedIds]=useState<Set<string>>(new Set()),[libraryBooks,setLibraryBooks]=useState<Book[]>([]),[pageNum,setPageNum]=useState(1),[hasMore,setHasMore]=useState(false),[catalogTotal,setCatalogTotal]=useState(0),[reader,setReader]=useState<Book|null>(null),[dark,setDark]=useState(false),[welcome,setWelcome]=useState(true),[email,setEmail]=useState(''),[password,setPassword]=useState(''),[loginError,setLoginError]=useState(''),[language,setLanguage]=useState('all'),[fontSize,setFontSize]=useState(18),[translation,setTranslation]=useState(''),[translated,setTranslated]=useState(''),[appUpdateAvailable,setAppUpdateAvailable]=useState(false),[appUpdateInfo,setAppUpdateInfo]=useState<PublishedAppUpdate|null>(null),[installedAppInfo,setInstalledAppInfo]=useState<InstalledAppInfo|null>(null),[lastCheckedAt,setLastCheckedAt]=useState<Date|null>(()=>{try{const value=localStorage.getItem('foryou:last-update-check');const date=value?new Date(value):null;return date&&!Number.isNaN(date.getTime())?date:null}catch{return null}}),[updateChecking,setUpdateChecking]=useState(false),[updateMessage,setUpdateMessage]=useState(''),[selectedCategory,setSelectedCategory]=useState('All'),[learnerOnly,setLearnerOnly]=useState(false),[offlineMode,setOfflineMode]=useState(false),[downloadedIds,setDownloadedIds]=useState<Set<string>>(new Set()),[downloadingIds,setDownloadingIds]=useState<Set<string>>(new Set()),[downloadMessage,setDownloadMessage]=useState(''),[discoveryTopic,setDiscoveryTopic]=useState(''),[discoverySort,setDiscoverySort]=useState('new'),[shelves,setShelves]=useState<Shelf[]>([]),[shelvesLoading,setShelvesLoading]=useState(false);const [searchSuggestions,setSearchSuggestions]=useState<Book[]>([]),[suggestionLoading,setSuggestionLoading]=useState(false),[suggestionsOpen,setSuggestionsOpen]=useState(false);const settingsReady=useRef(false),catalogRequest=useRef(0),suggestionRequest=useRef(0),learnerSavedBooks=useRef<Book[]|null>(null);
 useEffect(()=>{const updateAvailable=()=>setAppUpdateAvailable(true),offline=()=>setOfflineMode(true),online=()=>setOfflineMode(false);window.addEventListener('foryou:update-available',updateAvailable);window.addEventListener('offline',offline);window.addEventListener('online',online);return()=>{window.removeEventListener('foryou:update-available',updateAvailable);window.removeEventListener('offline',offline);window.removeEventListener('online',online)}},[]);
 useEffect(()=>{let active=true;if(!user){setDownloadedIds(new Set());return}void listOfflineBooks().then(records=>{if(active)setDownloadedIds(new Set(records.map(record=>record.book.id)))});return()=>{active=false}},[user?.id]);
 useEffect(()=>{const term=query.trim();const requestId=++suggestionRequest.current;if(!user||term.length<2){setSearchSuggestions([]);setSuggestionLoading(false);return}let active=true;const timer=window.setTimeout(async()=>{setSuggestionLoading(true);try{const params=new URLSearchParams({q:term,language,page:'1'});const data=await api(`/books/search?${params}`);if(active&&requestId===suggestionRequest.current)setSearchSuggestions((data.results as Book[]).slice(0,6))}catch{if(active)setSearchSuggestions([])}finally{if(active)setSuggestionLoading(false)}},300);return()=>{active=false;window.clearTimeout(timer)}},[query,language,user?.id]);
-async function checkAppUpdate(){
-  setUpdateChecking(true);
-  try{
-   if(!Capacitor.isNativePlatform()){
-    try{const registration=await navigator.serviceWorker.getRegistration();if(registration)await registration.update()}catch{}
-   }
-   const status=await checkForAppUpdate(API);
-   setInstalledAppInfo(status.installed);
-   setAppUpdateInfo(status.release);
-   setAppUpdateAvailable(status.available);
-   setUpdateMessage('');
-  }catch{
-   setAppUpdateInfo(null);
-   setAppUpdateAvailable(false);
-   setUpdateMessage('Could not check for updates right now. Please check your connection and try again.');
-  }finally{
-   setLastCheckedAt(new Date());
-   setUpdateChecking(false);
+  function rememberUpdateCheck(){const now=new Date();setLastCheckedAt(now);try{localStorage.setItem('foryou:last-update-check',now.toISOString())}catch{}}
+  function maybeShowUpdatePrompt(status:{available:boolean;release:PublishedAppUpdate}){
+   if(!status.available)return;
+   let dismissed='';try{dismissed=localStorage.getItem(`foryou:update-later:${status.release.versionCode}`)||''}catch{}
+   if(status.release.mandatory||!dismissed)setShowUpdatePrompt(true);
   }
- }
- async function checkForUpdatePrompt(){
-  try{
-   const status=await checkForAppUpdate(API);
-   setInstalledAppInfo(status.installed);
-   setAppUpdateInfo(status.release);
-   setAppUpdateAvailable(status.available);
-   setUpdateMessage('');
-   const announcement=consumeUpdateAnnouncement(status.installed);
-   if(announcement)setUpdatedNotice(announcement);
-   if(status.available){
-    let dismissed='';try{dismissed=localStorage.getItem(`foryou:update-later:${status.release.versionCode}`)||''}catch{}
-    if(status.release.mandatory||!dismissed)setShowUpdatePrompt(true);
-    await notifyAppUpdate(status.release.versionName);
+  async function checkAppUpdate(){
+   setUpdateChecking(true);
+   try{
+    if(!Capacitor.isNativePlatform()){
+     try{const registration=await navigator.serviceWorker.getRegistration();if(registration)await registration.update()}catch{}
+    }
+    const status=await checkForAppUpdate(API);
+    setInstalledAppInfo(status.installed);
+    setAppUpdateInfo(status.release);
+    setAppUpdateAvailable(status.available);
+    setUpdateMessage('');
+    maybeShowUpdatePrompt(status);
+    if(status.available)await notifyAppUpdate(status.release.versionName);
+   }catch{
+    setAppUpdateInfo(null);
+    setAppUpdateAvailable(false);
+    setUpdateMessage('Could not check for updates right now. Please check your connection and try again.');
+   }finally{
+    rememberUpdateCheck();
+    void persistUpdateStorage();
+    setUpdateChecking(false);
    }
-  }catch{}
- }
+  }
+  async function checkForUpdatePrompt(){
+   try{
+    const status=await checkForAppUpdate(API);
+    setInstalledAppInfo(status.installed);
+    setAppUpdateInfo(status.release);
+    setAppUpdateAvailable(status.available);
+    setUpdateMessage('');
+    const announcement=consumeUpdateAnnouncement(status.installed);
+    if(announcement)setUpdatedNotice(announcement);
+    maybeShowUpdatePrompt(status);
+    if(status.available)await notifyAppUpdate(status.release.versionName);
+    rememberUpdateCheck();
+    void persistUpdateStorage();
+   }catch{}
+  }
  async function restoreSession(){
   const token=await getSessionToken();
   if(!token){setAuthChecking(false);return}
@@ -111,7 +119,7 @@ async function checkAppUpdate(){
 async function applyAppUpdate(){if(!appUpdateInfo)return;setUpdateMessage('Downloading the update…');try{const result=await installNativeUpdate(API,appUpdateInfo);setUpdateMessage(result.permissionRequired?'Allow its you to install unknown apps in Android settings, then return and tap Update now again.':'Download complete. Confirm Install in the Android installer to finish updating.')}catch{setUpdateMessage('The update could not be downloaded. Please check your connection and try again.')}}
 useEffect(()=>{if(user)void checkAppUpdate()},[user]);
 useEffect(()=>{let active=true;const t=setTimeout(()=>setWelcome(false),2200);void restoreSession();const retry=window.setInterval(async()=>{const token=await getSessionToken();if(token&&!user)await restoreSession()},15000);return()=>{active=false;clearTimeout(t);window.clearInterval(retry)}},[user?.id]);
-useEffect(()=>{let listener:any;void checkForUpdatePrompt();(async()=>{try{listener=await CapacitorApp.addListener('appStateChange',({isActive})=>{if(isActive)void checkForUpdatePrompt()})}catch{}})();return()=>{listener?.remove?.()}},[]);
+ useEffect(()=>{let listener:any;void hydrateUpdateStorage().then(()=>checkForUpdatePrompt());(async()=>{try{listener=await CapacitorApp.addListener('appStateChange',({isActive})=>{if(isActive)void checkForUpdatePrompt()})}catch{}})();return()=>{listener?.remove?.()}},[]);
 useEffect(()=>{if(user){settingsReady.current=false;api('/settings').then((s:any)=>{setDark(s.theme==='dark');setFontSize(s.fontSize)}).catch(()=>{}).finally(()=>{settingsReady.current=true})}},[user]);
 useEffect(()=>{if(user&&settingsReady.current)api('/settings').then((s:any)=>api('/settings',{method:'PUT',body:JSON.stringify({...s,theme:dark?'dark':'light',fontSize})})).catch(()=>{})},[dark,fontSize,user]);
 async function loadLibrary(){try{const d=await api('/library');setFavoriteIds(new Set(d.favorites.map((x:any)=>x.bookId)));setSavedIds(new Set(d.saved.map((x:any)=>x.bookId)));const rows=[...d.favorites,...d.saved].map((x:any)=>({...x.book,formats:typeof x.book.formats==='string'?JSON.parse(x.book.formats):x.book.formats}));const snapshot=[...new Map<string,Book>(rows.map((b:Book)=>[b.id,{...b,categories:Array.isArray(b.categories)?b.categories:JSON.parse(b.categories||'[]')} ] as [string,Book])).values()];setLibraryBooks(snapshot);if(user)void offlineSet(`library:${user.id}`,{books:snapshot,favorites:d.favorites.map((x:any)=>x.bookId),saved:d.saved.map((x:any)=>x.bookId)})}catch{if(user){const cached=await offlineGet<any>(`library:${user.id}`);if(cached){setLibraryBooks(cached.books||[]);setFavoriteIds(new Set(cached.favorites||[]));setSavedIds(new Set(cached.saved||[]))}}}}
@@ -179,12 +187,13 @@ const allShownBooks=useMemo(()=>tab==='Favorites'?libraryBooks.filter(b=>favorit
    await saveOfflineBook(record);setDownloadedIds(prev=>new Set(prev).add(book.id));
    if(!quiet)setDownloadMessage(kind==='metadata'?`${book.title} is saved as a shortcut. The source page still needs internet.`:`${book.title} is saved on this phone.`);
    return true;
-  }catch(e){if(!quiet)setDownloadMessage((e as Error).message||'Could not save this book offline.');return false}
-  finally{setDownloadingIds(prev=>{const next=new Set(prev);next.delete(book.id);return next})}
- }
+   }catch(e){const raw=(e as Error).message||'';const message=/quota|exceed|storage|failed to execute 'put'/i.test(raw)?'Device storage is full. Remove downloaded books and try again.':raw||'Could not save this book offline.';if(!quiet)setDownloadMessage(message);return false}
+   finally{setDownloadingIds(prev=>{const next=new Set(prev);next.delete(book.id);return next})}
+  }
   async function downloadAll(){
    const targets=shownBooks.filter(book=>!downloadedIds.has(book.id));
    if(!targets.length){setDownloadMessage('All visible books are already saved.');return}
+   try{const estimate=await navigator.storage?.estimate?.();if(estimate?.quota&&typeof estimate.usage==='number'&&estimate.quota-estimate.usage<20*1024*1024){setDownloadMessage('Device storage is nearly full. Remove downloaded books and try again.');return}}catch{}
    let saved=0;setDownloadMessage(`Saving books for offline… 0 of ${targets.length}`);
    for(let index=0;index<targets.length;index++){if(await saveBookOffline(targets[index],true))saved++;setDownloadMessage(`Saving books for offline… ${index+1} of ${targets.length}`)}
    setDownloadMessage(`Saved ${saved} of ${targets.length} books for offline reading.`);
@@ -202,13 +211,13 @@ return <><div className={dark?'app dark':'app'}><header className="topbar"><butt
 <section className="books-section"><div className="section-heading"><div><span className="eyebrow">{tab==='Home'?'A FEW PLACES TO BEGIN':'YOUR COLLECTION'}</span><h2>{tab==='Home'?'Stories to get lost in':tab==='Favorites'?'Your favorites':'Books for your shelf'}</h2></div><span className="count">{allShownBooks.length} loaded{catalogTotal>0?` · ${catalogTotal.toLocaleString()} source matches`:''}</span></div>{(tab==='Home'||tab==='Explore')&&<p className="catalog-note">No fixed book-count limit. Catalog sources report {catalogTotal.toLocaleString()} matching source records. This is a source-record count, not a verified count of distinct books. Only public-access full-text editions with a known year are shown. Load more pages to keep exploring. Publication years appear on each book when the source supplies them.</p>}<div className="category-row" aria-label="Book categories">{categoryCounts.map(category=><button key={category.name} className={selectedCategory===category.name?'category-chip active':'category-chip'} onClick={()=>setSelectedCategory(category.name)}>{category.name}<span>{category.count}</span></button>)}</div>{statusMessage&&<p className="reader-message">{statusMessage}</p>}{busy&&!shownBooks.length?<div className="book-grid">{[0,1,2,3].map(n=><div className="skeleton" key={n}/>)}</div>:error&&!shownBooks.length?<div className="empty"><div className="empty-flower"><LavenderBouquet className="small-bouquet"/></div><p>{error}</p><button className="text-button" onClick={()=>discover(1,false)}>Browse books</button></div>:shownBooks.length?<div className="book-grid">{shownBooks.map(b=><BookCard key={b.id} book={b} onClick={()=>openDetails(b)} favorite={favoriteIds.has(b.id)} onFavorite={()=>toggle('favorite',b)} downloaded={downloadedIds.has(b.id)} downloading={downloadingIds.has(b.id)} onDownload={()=>void saveBookOffline(b)}/>)}</div>:<div className="empty"><div className="empty-flower"><LavenderBouquet className="small-bouquet"/></div><p>{tab==='Favorites'?'Your favorite books will gather here.':'Your shelf is waiting for a story.'}</p><button className="text-button" onClick={()=>{setTab('Explore');discover(1,false)}}>Explore books</button></div>}<div className="load-more">{hasMore&&tab!=='Favorites'&&tab!=='My Library'&&<button className="secondary" onClick={loadMore} disabled={busy}>Load more books</button>}<button className="secondary" onClick={()=>void loadAllBooks()} disabled={busy}>Load all books</button><button className="secondary" onClick={()=>void downloadAll()} disabled={busy||!!downloadingIds.size}>Download all</button></div>{downloadMessage&&<p className="reader-message">{downloadMessage}</p>}</section><section className="notice"><ShieldCheck size={18}/><span>Availability and public-domain rules can differ by country. Check the linked source for local rights details.</span></section></>}</main>
 <nav className="bottom-nav">{[{name:'Home',icon:House},{name:'Explore',icon:Compass},{name:'My Library',icon:Library},{name:'Favorites',icon:Heart},{name:'Profile',icon:UserRound}].map(({name,icon:Icon})=><button key={name} className={tab===name?'nav-item current':'nav-item'} onClick={()=>{setSelected(null);setTab(name);if(name==='Explore'&&books.length===0)discover(1,false)}}><Icon size={20}/><span>{name}</span></button>)}</nav></div>{updateOverlays}</>;}
 function BookCover({book,className='',size='M'}:{book:Book;className?:string;size?:CoverSize}){
- const [imageFailed,setImageFailed]=useState(false),[imageLoaded,setImageLoaded]=useState(false);
- const source=useMemo(()=>coverSource(book,size),[book.coverUrl,book.coverId,book.olid,book.isbn,book.id,size]);
- const palette=useMemo(()=>coverPalette(`${book.title}|${book.authors}|${book.id||''}`),[book.title,book.authors,book.id]);
- const style={background:palette.background,color:palette.foreground,'--cover-accent':palette.accent} as React.CSSProperties;
- useEffect(()=>{setImageFailed(false);setImageLoaded(false)},[source?.src]);
- const hasImage=!!source&&!imageFailed;
- return <div className={`book-cover ${className} ${hasImage?'has-cover':'cover-fallback'}`} style={style}>{hasImage&&source?<><div className={`cover-skeleton ${imageLoaded?'loaded':''}`}/><img src={source.src} srcSet={source.srcSet} sizes={size==='L'?'(max-width:700px) 35vw, 210px':'(max-width:700px) 45vw, 180px'} alt={`Cover of ${book.title}`} loading={size==='L'?'eager':'lazy'} decoding="async" onLoad={()=>setImageLoaded(true)} onError={()=>setImageFailed(true)}/></>:<><div className="cover-flower"><LavenderBouquet className="cover-bouquet"/></div><div className="cover-title">{book.title}</div><div className="cover-author">{book.authors}</div><div className="cover-spine"/></>}</div>
+  const [candidateIndex,setCandidateIndex]=useState(0),[imageLoaded,setImageLoaded]=useState(false);
+  const candidates=useMemo(()=>coverSources(book,size),[book.coverUrl,book.coverId,book.olid,book.isbn,book.id,size]);
+  const palette=useMemo(()=>coverPalette(`${book.title}|${book.authors}|${book.id||''}`),[book.title,book.authors,book.id]);
+  const style={background:palette.background,color:palette.foreground,'--cover-accent':palette.accent} as React.CSSProperties;
+  useEffect(()=>{setCandidateIndex(0);setImageLoaded(false)},[candidates]);
+  const source=candidates[candidateIndex]||null,hasImage=!!source;
+  return <div className={`book-cover ${className} ${hasImage?'has-cover':'cover-fallback'}`} style={style}>{hasImage?<><div className={`cover-skeleton ${imageLoaded?'loaded':''}`}/><img src={source!.src} srcSet={source!.srcSet} sizes={size==='L'?'(max-width:700px) 35vw, 210px':'(max-width:700px) 45vw, 180px'} alt={`Cover of ${book.title}`} loading={size==='L'?'eager':'lazy'} decoding="async" onLoad={()=>setImageLoaded(true)} onError={()=>{setImageLoaded(false);setCandidateIndex(index=>index+1<candidates.length?index+1:candidates.length)}}/></>:<><div className="cover-flower"><LavenderBouquet className="cover-bouquet"/></div><div className="cover-title">{book.title}</div><div className="cover-author">{book.authors}</div><div className="cover-spine"/></>}</div>
 }
 function ShelfRow({shelf,onOpen,onSeeAll}:{shelf:Shelf;onOpen:(book:Book)=>void;onSeeAll:()=>void}){
  if(!shelf.books.length)return null;

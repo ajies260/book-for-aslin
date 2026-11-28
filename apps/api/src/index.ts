@@ -5,9 +5,9 @@ import express,{Request,Response,NextFunction} from 'express';
 import {spawn,ChildProcessWithoutNullStreams} from 'node:child_process';import {createHash} from 'node:crypto';import {existsSync} from 'node:fs';import {createInterface} from 'node:readline';
 import {SessionData} from 'express-session';
 import {mkdir,mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join,resolve} from 'node:path';import {Readable,Transform} from 'node:stream';import {pipeline} from 'node:stream/promises';
-import cors from 'cors';import helmet from 'helmet';import session from 'express-session';import rateLimit from 'express-rate-limit';import argon2 from 'argon2';import {z} from 'zod';import {PrismaClient} from '@prisma/client';import {fetchGutenbergEpub,gutenberg} from './adapters/gutendex';import {getWikisourceText,wikisource} from './adapters/wikisource';import {Book,Format} from './adapters/types';import {openLibrary} from './adapters/openlibrary';import {projectMadurai,getProjectMaduraiText} from './adapters/projectmadurai';import {openTextbooks} from './adapters/opentextbooks';import {BookFetchError,fetchBookBuffer,fetchBookText} from './book-fetch';import {loadShelves} from './shelves';
+import cors from 'cors';import helmet from 'helmet';import session from 'express-session';import rateLimit from 'express-rate-limit';import argon2 from 'argon2';import {z} from 'zod';import {PrismaClient} from '@prisma/client';import {fetchGutenbergEpub,gutenberg,gutenbergDownloadUrls} from './adapters/gutendex';import {getWikisourceText,wikisource} from './adapters/wikisource';import {Book,Format} from './adapters/types';import {openLibrary} from './adapters/openlibrary';import {projectMadurai,getProjectMaduraiText} from './adapters/projectmadurai';import {openTextbooks} from './adapters/opentextbooks';import {BookFetchError,fetchBookBuffer,fetchBookText} from './book-fetch';import {loadShelves} from './shelves';
 dotenv.config({path:resolve(process.cwd(),'../../.env')});
-const app=express(), prisma=new PrismaClient(), PORT=Number(process.env.PORT||4000); const adapters=[gutenberg,wikisource,openLibrary,projectMadurai];
+export const app=express(), prisma=new PrismaClient(), PORT=Number(process.env.PORT||4000); export const adapters=[gutenberg,wikisource,openLibrary,projectMadurai];
 const SESSION_TTL_MS=365*24*60*60*1000;
 const DUMMY_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$AMzFMgLje/wKcjtZNYUPFg$o3t+dROstAJVWJB6HjUspvN+feQmNyWsJTwwIlUy+5c';
 if(!process.env.SESSION_SECRET)throw new Error('SESSION_SECRET must be set in .env.');
@@ -33,6 +33,8 @@ function safeTranslationDetail(value:string){return value.replace(/\b(key|api_ke
 let googleDisabledUntil=0;
 const GOOGLE_TRANSLATE_URL='https://translation.googleapis.com/language/translate/v2';
 const translationCache=new Map<string,{expires:number;value:string}>();
+const localWorkerPath=resolve(process.cwd(),'.venv/bin/python');
+function localWorkerInstalled(){return process.env.TRANSLATE_LOCAL_DISABLED!=='1'&&existsSync(localWorkerPath)}
 function translationHash(text:string){return createHash('sha256').update(text).digest('hex')}
 function getCachedTranslation(key:string){const hit=translationCache.get(key);if(!hit)return null;if(hit.expires<=Date.now()){translationCache.delete(key);return null}return hit.value}
 function setCachedTranslation(key:string,value:string){if(translationCache.size>=1000){const oldest=translationCache.keys().next().value;if(oldest)translationCache.delete(oldest)}translationCache.set(key,{value,expires:Date.now()+24*60*60_000})}
@@ -57,7 +59,7 @@ async function googleTranslate(texts:string[],source:string,target:string):Promi
  const results:string[]=new Array(texts.length).fill('');
  const pending:{index:number;text:string}[]=[];
  texts.forEach((text,index)=>{const cacheKey=`google:${source}:${target}:${translationHash(text)}`;const hit=getCachedTranslation(cacheKey);if(hit!==null)results[index]=hit;else pending.push({index,text})});
- for(const batch of translationBatches(pending,item=>item.text.length)){
+  for(const batch of translationBatches(pending,item=>item.text.length)){
    let translated:string[];
    try{
     const url=new URL(GOOGLE_TRANSLATE_URL);url.searchParams.set('key',key);
@@ -65,46 +67,68 @@ async function googleTranslate(texts:string[],source:string,target:string):Promi
     if(!response.ok){
      const detail=safeTranslationDetail(await response.text().catch(()=>''));
      console.error('Translation provider error',JSON.stringify({provider:'google',status:response.status,detail:detail||null}));
-     if(response.status===401||response.status===403)throw new GooglePermissionError('Google Translate could not use this API key. Enable the Cloud Translation API for translate.googleapis.com, then restart the API.');
-     throw new TranslationError(`Google Translate returned HTTP ${response.status}${detail?`: ${detail}`:''}.`,{code:`GOOGLE_HTTP_${response.status}`,provider:'google',status:response.status});
+     if(response.status===401||response.status===403||/api[_ -]?key|not valid|invalid|unauthorized|permission|forbidden/i.test(detail))throw new GooglePermissionError('Google Translate rejected the configured API key.');
+     throw new TranslationError(`Google Translate returned HTTP ${response.status}.`,{code:`GOOGLE_HTTP_${response.status}`,provider:'google',status:response.status});
     }
     const payload=await response.json() as {data?:{translations?:{translatedText:string}[]}};
     translated=payload.data?.translations?.map(item=>item.translatedText)||[];
-   }catch(error){if(error instanceof TranslationError)throw error;const detail=safeTranslationDetail(error instanceof Error?error.message:'unknown error');console.error('Translation provider error',JSON.stringify({provider:'google',transport:true,detail:detail||null}));throw new TranslationError(`Google Translate could not be reached${detail?`: ${detail}`:''}.`,{code:'GOOGLE_TRANSPORT',provider:'google'})}
+   }catch(error){if(error instanceof TranslationError)throw error;const detail=safeTranslationDetail(error instanceof Error?error.message:'unknown error');console.error('Translation provider error',JSON.stringify({provider:'google',transport:true,detail:detail||null}));throw new TranslationError('Google Translate could not be reached.',{code:'GOOGLE_TRANSPORT',provider:'google'})}
+
   if(translated.length!==batch.length)throw new TranslationError('Google Translate returned an incomplete response. Please retry.');
   batch.forEach((item,index)=>{const value=translated[index];results[item.index]=value;setCachedTranslation(`google:${source}:${target}:${translationHash(item.text)}`,value)});
  }
  return results;
 }
 async function translateBatch(texts:string[],source:string,target:string):Promise<{translations:string[];label:string;notice?:string}>{
- if(process.env.GOOGLE_TRANSLATE_API_KEY&&Date.now()>=googleDisabledUntil){
-  try{return {translations:await googleTranslate(texts,source,target),label:'Google Translate'}}
-  catch(error){if(!(error instanceof GooglePermissionError))throw error;googleDisabledUntil=Date.now()+10*60_000;console.warn('Google Translate key is not authorized; using the fallback translator for 10 minutes.')}
- }
-  const url=process.env.LIBRETRANSLATE_URL;
-  const localWorkerInstalled=existsSync(resolve(process.cwd(),'.venv/bin/python'));
-  const translations:string[]=[];
-  for(const text of texts){
-   const cacheKey=`provider:${source}:${target}:${translationHash(text)}`;const hit=getCachedTranslation(cacheKey);if(hit!==null){translations.push(hit);continue}
-   let value:string;
-   if(url){
-    try{
-     const response=await fetch(`${url.replace(/\/$/,'')}/translate`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:text,source:source||'auto',target,format:'text',api_key:process.env.LIBRETRANSLATE_API_KEY||undefined}),signal:AbortSignal.timeout(30000)});
-     if(!response.ok){const detail=safeTranslationDetail(await response.text().catch(()=>''));console.error('Translation provider error',JSON.stringify({provider:'libretranslate',status:response.status,detail:detail||null}));throw new TranslationError(`LibreTranslate returned HTTP ${response.status}${detail?`: ${detail}`:''}.`,{code:`LIBRE_HTTP_${response.status}`,provider:'libretranslate',status:response.status})}
-     const data=await response.json() as {translatedText:string};value=data.translatedText;
-    }catch(error){if(error instanceof TranslationError)throw error;const detail=safeTranslationDetail(error instanceof Error?error.message:'unknown error');console.error('Translation provider error',JSON.stringify({provider:'libretranslate',transport:true,detail:detail||null}));throw new TranslationError(`LibreTranslate could not be reached${detail?`: ${detail}`:''}.`,{code:'LIBRE_TRANSPORT',provider:'libretranslate'})}
-   }else{
-    if(!localWorkerInstalled)throw new TranslationError('Translation is not configured on this server. Ask the admin to set GOOGLE_TRANSLATE_API_KEY or LIBRETRANSLATE_URL.',{code:'TRANSLATION_NOT_CONFIGURED',provider:'none'});
-    value=await translateLocally(text,source||'auto',target);
-   }
-   if(typeof value!=='string'||!value)throw new TranslationError('Translation returned an empty response. Please retry.',{code:'TRANSLATION_EMPTY',provider:url?'libretranslate':'local'});
-   setCachedTranslation(cacheKey,value);translations.push(value);
+  const attempts:Array<{label:string;notice?:string;run:()=>Promise<string[]>}>=[];
+  if(process.env.GOOGLE_TRANSLATE_API_KEY&&Date.now()>=googleDisabledUntil)attempts.push({label:'Google Translate',notice:'Google Translate is not enabled for this key. Another provider was used; enable translate.googleapis.com to use Google.',run:()=>googleTranslate(texts,source,target)});
+  if(process.env.LIBRETRANSLATE_URL){
+   const base=process.env.LIBRETRANSLATE_URL.replace(/\/$/,'');
+   attempts.push({label:'LibreTranslate',run:async()=>{
+    const values:string[]=[];
+    for(const text of texts){
+     const cacheKey=`provider:${source}:${target}:${translationHash(text)}`;const hit=getCachedTranslation(cacheKey);if(hit!==null){values.push(hit);continue}
+     let response:Awaited<ReturnType<typeof fetch>>;
+     try{response=await fetch(`${base}/translate`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:text,source:source||'auto',target,format:'text',api_key:process.env.LIBRETRANSLATE_API_KEY||undefined}),signal:AbortSignal.timeout(30000)})}
+     catch(error){const detail=safeTranslationDetail(error instanceof Error?error.message:'unknown error');console.error('Translation provider error',JSON.stringify({provider:'libretranslate',transport:true,detail:detail||null}));throw new TranslationError('LibreTranslate could not be reached.',{code:'LIBRE_TRANSPORT',provider:'libretranslate'})}
+     if(!response.ok){const detail=safeTranslationDetail(await response.text().catch(()=>''));console.error('Translation provider error',JSON.stringify({provider:'libretranslate',status:response.status,detail:detail||null}));throw new TranslationError(`LibreTranslate returned HTTP ${response.status}.`,{code:`LIBRE_HTTP_${response.status}`,provider:'libretranslate',status:response.status})}
+     const data=await response.json() as {translatedText?:unknown};const value=typeof data.translatedText==='string'?data.translatedText:'';
+     if(!value||value.length>text.length*8+1000)throw new TranslationError('LibreTranslate returned an unusable response.',{code:'LIBRE_INVALID',provider:'libretranslate'});
+     setCachedTranslation(cacheKey,value);values.push(value);
+    }
+    return values;
+   }});
   }
-   return {translations,label:url?'Machine translation':localWorkerInstalled?'On-device machine translation':'Translation service unavailable',notice:process.env.GOOGLE_TRANSLATE_API_KEY?'Google Translate is not enabled for this key. Used the app translator instead; enable translate.googleapis.com to use Google.':undefined};
-}
+  if(localWorkerInstalled())attempts.push({label:'On-device machine translation',run:async()=>{
+   const values:string[]=[];
+   for(const text of texts){
+    const cacheKey=`provider:${source}:${target}:${translationHash(text)}`;const hit=getCachedTranslation(cacheKey);if(hit!==null){values.push(hit);continue}
+    const value=await translateLocally(text,source||'auto',target);
+    if(!value.trim()||value.length>text.length*8+1000)throw new TranslationError('The local translator returned an unusable response.',{code:'LOCAL_INVALID',provider:'local'});
+    setCachedTranslation(cacheKey,value);values.push(value);
+   }
+   return values;
+  }});
+   if(!attempts.length)throw new TranslationError('Translation is not configured on this server. Ask the administrator to enable a translation provider.',{code:'TRANSLATION_NOT_CONFIGURED',provider:'none'});
+   let last:unknown,googleFallbackNotice:string|undefined;
+   for(const [index,attempt] of attempts.entries()){
+    try{
+     const translations=await attempt.run();
+     if(translations.length!==texts.length||translations.some(value=>typeof value!=='string'||!value.trim()))throw new TranslationError('Translation returned an incomplete response. Please retry.',{code:'TRANSLATION_EMPTY',provider:attempt.label});
+     return {translations,label:attempt.label,notice:index>0?attempt.notice||googleFallbackNotice:undefined};
+    }catch(error){
+     last=error;
+     if(error instanceof GooglePermissionError){googleFallbackNotice='Google Translate is not enabled for this key. Another provider was used; enable translate.googleapis.com to use Google.';googleDisabledUntil=Date.now()+10*60_000;console.warn('Google Translate key is not authorized; using another provider for 10 minutes.')}
+     const failure=error instanceof TranslationError?error:new TranslationError(error instanceof Error?error.message:'unknown translation error');
+     console.warn('Translation provider failed',JSON.stringify({provider:failure.provider,code:failure.code,status:failure.status??null,message:failure.message.slice(0,200)}));
+    }
+   }
+   throw last instanceof TranslationError?last:new TranslationError('Translation providers are unavailable right now.',{code:'TRANSLATION_UNAVAILABLE',provider:'all'});
+  }
+
 function runVoiceCommand(command:string,args:string[]){return new Promise<void>((resolvePromise,rejectPromise)=>{const child=spawn(command,args,{stdio:'ignore'});const timer=setTimeout(()=>{child.kill('SIGKILL');rejectPromise(new Error('Voice generation took too long.'))},15000);child.once('error',error=>{clearTimeout(timer);rejectPromise(error)});child.once('close',code=>{clearTimeout(timer);if(code===0)resolvePromise();else rejectPromise(new Error(`${command} could not create the requested voice audio.`))})})}
 async function polite(a:typeof adapters[number]){const last=sourceLastRequest.get(a.id)||0;const wait=Math.max(0,900-(Date.now()-last));if(wait)await new Promise(r=>setTimeout(r,wait));sourceLastRequest.set(a.id,Date.now());}
-async function cachedSearch(a:typeof adapters[number],q:string,lang:string|undefined,page:number){const key=[a.id,q.toLocaleLowerCase(),lang||'',page].join('|');const hit=searchCache.get(key);if(hit&&hit.expires>Date.now())return hit.value;let job=inFlight.get(key);if(!job){job=polite(a).then(()=>a.search(q,lang,page)).then(value=>{searchCache.set(key,{expires:Date.now()+5*60_000,value});return value}).finally(()=>inFlight.delete(key));inFlight.set(key,job)}return job;}
+async function cachedSearch(a:typeof adapters[number],q:string,lang:string|undefined,page:number){const key=[a.id,q.toLocaleLowerCase(),lang||'',page].join('|');const hit=searchCache.get(key);if(hit&&hit.expires>Date.now())return hit.value;let job=inFlight.get(key);if(!job){job=polite(a).then(()=>a.search(q,lang,page)).then(value=>{const capped={...value,books:value.books.slice(0,20)};if(searchCache.size>=500){const oldest=searchCache.keys().next().value;if(oldest)searchCache.delete(oldest)}searchCache.set(key,{expires:Date.now()+5*60_000,value:capped});return capped}).finally(()=>inFlight.delete(key));inFlight.set(key,job)}return job;}
 app.set('trust proxy',1);
 app.use(helmet());
 const defaultCorsOrigins=['http://localhost:5173','http://localhost','https://localhost','capacitor://localhost','http://localhost:4000','https://book-for-aslin.vercel.app'];
@@ -180,7 +204,7 @@ app.get('/api/health',async(_req,res)=>{
   let database=false;
   try{await prisma.$queryRaw`SELECT 1`;database=true}catch(error){console.error('Health check database probe failed:',error)}
   const sources=await Promise.all(adapters.map(async a=>{try{return {source:a.id,healthy:await a.health()}}catch{return {source:a.id,healthy:false}}}));
-  const translation={googleConfigured:!!process.env.GOOGLE_TRANSLATE_API_KEY,libreConfigured:!!process.env.LIBRETRANSLATE_URL,localWorkerInstalled:existsSync(resolve(process.cwd(),'.venv/bin/python'))};
+  const translation={googleConfigured:!!process.env.GOOGLE_TRANSLATE_API_KEY,libreConfigured:!!process.env.LIBRETRANSLATE_URL,localWorkerInstalled:localWorkerInstalled()};
   res.status(200).json({ok:database,database,sources,translation,service:'for-you-books-api'});
  });
 app.get('/api/shelves',auth,async(_req,res)=>{
@@ -208,7 +232,7 @@ app.get('/api/auth/me',auth,async(req,res)=>{
  catch{return fail(res,500,'Could not load your profile.')}
 });
 app.get('/api/books/search',auth,async(req,res)=>{const q=z.string().trim().min(1).max(200).safeParse(req.query.q);if(!q.success)return fail(res,400,'Enter a title, author, subject, or keyword.');const language=typeof req.query.language==='string'?req.query.language:undefined;const page=Math.max(1,Number(req.query.page||1));const searchAdapters=adapters.filter(a=>a.id!=='projectmadurai'||language==='ta'||/[\u0B80-\u0BFF]/u.test(q.data));const settled=await Promise.allSettled(searchAdapters.map(a=>cachedSearch(a,q.data,language,page)));const books=settled.flatMap(x=>x.status==='fulfilled'?x.value.books:[]);const result=mergeCatalogBooks(books);const openLibraryIndex=searchAdapters.findIndex(a=>a.id==='openlibrary');const openLibraryResult=settled[openLibraryIndex];const catalogTotal=openLibraryResult?.status==='fulfilled'?openLibraryResult.value.total:undefined;res.json({results:result,total:result.length,catalogTotal,page,hasMore:settled.some(x=>x.status==='fulfilled'&&!!x.value.next),partial: settled.some(x=>x.status==='rejected'),unavailableSources:settled.flatMap((x,i)=>x.status==='rejected'?[searchAdapters[i].id]:[])})});
-app.get('/api/books/discover',auth,async(req,res)=>{if(req.query.learner==='1')return res.json({results:languageLearningBooks,total:languageLearningBooks.length,catalogTotal:languageLearningBooks.length,page:1,hasMore:false,partial:false});const language=typeof req.query.language==='string'?req.query.language:'all';const page=Math.max(1,Number(req.query.page||1));const topic=typeof req.query.topic==='string'?req.query.topic:'';const sort=req.query.sort==='old'?'old':'new';const allowed=['world','education','history','geography','astronomy','nature','culture','travel','science','philosophy','general-knowledge','comics-cartoon','comedy-humor','mystery','romance','fiction','story-books','biography','poetry','religion','children','brain-mind','bible','tamil-nadu'];if(topic&&!allowed.includes(topic))return fail(res,400,'Choose a listed subject.');try{const selectedLanguage=language==='ta'||topic==='tamil-nadu'?'ta':language;const requests:Promise<{books:Book[];total?:number;next?:string|null}>[]=[gutenberg.discover(selectedLanguage,page,topic),openLibrary.discover(selectedLanguage,page,topic,sort)];if(topic==='education')requests.push(openTextbooks.discover(page));if(selectedLanguage==='ta')requests.push(projectMadurai.search('', 'ta', page));const settled=await Promise.allSettled(requests);const books=mergeCatalogBooks(settled.flatMap(x=>x.status==='fulfilled'?x.value.books:[]));books.sort((a,b)=>{if(a.year===undefined)return 1;if(b.year===undefined)return -1;return sort==='old'?a.year-b.year:b.year-a.year});if(language==='all'&&!topic&&page===1)books.unshift(polyglotGuide);res.json({results:books,total:books.length,catalogTotal:(settled[1]?.status==='fulfilled'?(settled[1].value.total||0):0)+(topic==='education'&&settled[2]?.status==='fulfilled'?(settled[2].value.total||0):0),page,hasMore:settled.some(x=>x.status==='fulfilled'&&!!x.value.next),partial:settled.some(x=>x.status==='rejected')})}catch{return fail(res,502,'The book catalog is temporarily unavailable. Please try again.')}});
+app.get('/api/books/discover',auth,async(req,res)=>{if(req.query.learner==='1')return res.json({results:languageLearningBooks,total:languageLearningBooks.length,catalogTotal:languageLearningBooks.length,page:1,hasMore:false,partial:false});const language=typeof req.query.language==='string'?req.query.language:'all';const page=Math.max(1,Number(req.query.page||1));const topic=typeof req.query.topic==='string'?req.query.topic:'';const sort=req.query.sort==='old'?'old':'new';const allowed=['world','education','history','geography','astronomy','nature','culture','travel','science','philosophy','general-knowledge','comics-cartoon','comedy-humor','mystery','romance','fiction','classics','story-books','biography','poetry','religion','children','brain-mind','bible','tamil-nadu'];if(topic&&!allowed.includes(topic))return fail(res,400,'Choose a listed subject.');try{const selectedLanguage=language==='ta'||topic==='tamil-nadu'?'ta':language;const requests:Promise<{books:Book[];total?:number;next?:string|null}>[]=[gutenberg.discover(selectedLanguage,page,topic),openLibrary.discover(selectedLanguage,page,topic,sort)];if(topic==='education')requests.push(openTextbooks.discover(page));if(selectedLanguage==='ta')requests.push(projectMadurai.search('', 'ta', page));const settled=await Promise.allSettled(requests);const books=mergeCatalogBooks(settled.flatMap(x=>x.status==='fulfilled'?x.value.books:[]));books.sort((a,b)=>{if(a.year===undefined)return 1;if(b.year===undefined)return -1;return sort==='old'?a.year-b.year:b.year-a.year});if(language==='all'&&!topic&&page===1)books.unshift(polyglotGuide);res.json({results:books,total:books.length,catalogTotal:(settled[1]?.status==='fulfilled'?(settled[1].value.total||0):0)+(topic==='education'&&settled[2]?.status==='fulfilled'?(settled[2].value.total||0):0),page,hasMore:settled.some(x=>x.status==='fulfilled'&&!!x.value.next),partial:settled.some(x=>x.status==='rejected')})}catch{return fail(res,502,'The book catalog is temporarily unavailable. Please try again.')}});
 app.get('/api/books/:id',auth,async(req,res)=>{const id=decodeURIComponent(pathParam(req.params.id));const book=await catalogBookDetails(id);if(book){await persistBook(book).catch(()=>null);return res.json(book)}const found=await prisma.book.findUnique({where:{id}});return found?res.json({...found,formats:JSON.parse(found.formats),categories:JSON.parse(found.categories)}):fail(res,404,'This book has no free legal copy yet.')});
 app.get('/api/books/:id/content',auth,async(req,res)=>{
  const id=decodeURIComponent(pathParam(req.params.id));
@@ -217,9 +241,22 @@ app.get('/api/books/:id/content',auth,async(req,res)=>{
    const archiveId=id.split(':').at(-1)||'';
    if(!/^[A-Za-z0-9._-]+$/.test(archiveId))return fail(res,400,'Invalid book identifier.');
    const content=await cachedBookText(id,async()=>{const response=await fetchBookText(`https://archive.org/download/${encodeURIComponent(archiveId)}/${encodeURIComponent(archiveId)}_djvu.txt`,{label:`openlibrary:${archiveId}`,accept:'text/plain,*/*;q=0.8',maxBytes:8*1024*1024});const text=response.value.trim();return text?{text:text.slice(0,1000000)}:null});
-   return content?res.json(content):fail(res,404,'The source does not provide downloadable text for this book.');
-  }
-  if(!id.startsWith('wikisource:')&&!id.startsWith('projectmadurai:'))return fail(res,400,'This source must be read from its official page.');
+    return content?res.json(content):fail(res,404,'The source does not provide downloadable text for this book.');
+   }
+   if(id.startsWith('gutenberg:')){
+    const number=id.slice('gutenberg:'.length);
+    if(!/^\d+$/.test(number))return fail(res,400,'This Gutenberg book cannot be read in the app.');
+    const content=await cachedBookText(id,async()=>{
+     let last:unknown=new BookFetchError('empty','No Gutenberg text mirror is available.',{label:`txt:${number}`,host:'gutenberg.org'});
+     for(const [index,url] of gutenbergDownloadUrls(number,'txt').entries()){
+      try{const response=await fetchBookBuffer(url,{label:`txt:${number}:mirror${index+1}`,accept:'text/plain,*/*;q=0.8',maxBytes:10*1024*1024,retries:1,expected:/text|plain|octet-stream/i});const text=response.value.toString('utf8').trim();if(!text)throw new BookFetchError('empty','The Gutenberg text mirror was empty.',{label:`txt:${number}`,host:'gutenberg.org'});return {text:text.slice(0,1000000),sourceUrl:url,license:'Project Gutenberg'}}
+      catch(error){last=error;console.warn('Gutenberg text mirror failed',JSON.stringify({index,message:error instanceof Error?error.message.slice(0,200):'unknown'}))}
+     }
+     throw last;
+    });
+    return content?res.json(content):fail(res,404,'No readable text is available for this Gutenberg book.');
+   }
+   if(!id.startsWith('wikisource:')&&!id.startsWith('projectmadurai:'))return fail(res,400,'This source must be read from its official page.');
   const content=await cachedBookText(id,()=>id.startsWith('projectmadurai:')?getProjectMaduraiText(id):getWikisourceText(id));
   if(!content)console.warn('Book text extractor returned no content',JSON.stringify({bookId:id}));
   return content?res.json(content):fail(res,404,'No readable text is available for this page yet.');
@@ -247,7 +284,7 @@ app.get('/api/books/:id/epub',auth,async(req,res)=>{
    await mkdir(folder,{recursive:true});await writeFile(file,data);bytes=data;
   }
   res.setHeader('Content-Length',String(bytes.length));res.setHeader('Content-Type','application/epub+zip');res.setHeader('Cache-Control','private, max-age=3600');res.setHeader('Content-Disposition',`inline; filename="${bookId}.epub"`);res.send(bytes);
- }catch(error){console.error('EPUB reader download failed',JSON.stringify({type:error instanceof BookFetchError?error.code:error instanceof Error?error.name:'unknown',host:error instanceof BookFetchError?error.meta.host:null,status:error instanceof BookFetchError?error.meta.status||null:null,message:error instanceof Error?error.message.slice(0,300):'unknown'}));fail(res,502,'The book did not finish loading from its source. Please retry.')}
+  }catch(error){console.error('EPUB reader download failed',JSON.stringify({type:error instanceof BookFetchError?error.code:error instanceof Error?error.name:'unknown',host:error instanceof BookFetchError?error.meta.host:null,status:error instanceof BookFetchError?error.meta.status||null:null,message:error instanceof Error?error.message.slice(0,300):'unknown'}));if(id.startsWith('gutenberg:'))return fail(res,404,'This EPUB is not available from Project Gutenberg right now. Open the source page to read or download it.');fail(res,502,'The book did not finish loading from its source. Please retry.')}
 });
 app.get('/api/library',auth,async(req,res)=>{const uid=currentUserId(req);const [favorites,saved,progress]=await Promise.all([prisma.favorite.findMany({where:{userId:uid},include:{book:true}}),prisma.savedBook.findMany({where:{userId:uid},include:{book:true}}),prisma.readingProgress.findMany({where:{userId:uid},include:{book:true},orderBy:{updatedAt:'desc'}})]);res.json({favorites,saved,progress})});
 app.put('/api/library/:bookId/:kind',auth,async(req,res)=>{const uid=currentUserId(req),bookId=decodeURIComponent(pathParam(req.params.bookId)),kind=pathParam(req.params.kind);if(kind!=='favorite'&&kind!=='saved')return fail(res,400,'Unknown library action.');try{const existing=await prisma.book.findUnique({where:{id:bookId},select:{id:true}});if(!existing){const book=await catalogBookDetails(bookId);if(!book)return fail(res,404,'This book is no longer available from its source.');await persistBook(book)}if(kind==='favorite')await prisma.favorite.upsert({where:{userId_bookId:{userId:uid,bookId}},create:{userId:uid,bookId},update:{}});else await prisma.savedBook.upsert({where:{userId_bookId:{userId:uid,bookId}},create:{userId:uid,bookId},update:{}});res.json({ok:true})}catch(error){console.error('Could not save book to library:',error);return fail(res,500,'Could not save this book right now. Please retry.')}});
@@ -263,12 +300,14 @@ app.post('/api/translate',auth,async(req,res)=>{
  if(!s.success)return fail(res,400,'Choose a short passage to translate.');
   const texts=s.data.texts||[s.data.text!],source=s.data.source||'auto',requestId=`tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`;
   try{const {translations,label,notice}=await translateBatch(texts,source,s.data.target);res.json({translation:translations[0],translations,label,notice})}
-  catch(error){
-   const failure=error instanceof TranslationError?error:new TranslationError(error instanceof Error?error.message:'Translation is unavailable right now.');
-   const details={requestId,provider:failure.provider,code:failure.code,status:failure.status??null};
-   console.error('Translation failed',JSON.stringify({...details,textCount:texts.length,source,target:s.data.target,message:failure.message.slice(0,300)}));
-   res.status(503).json({error:failure.message,details});
-  }
+   catch(error){
+    const failure=error instanceof TranslationError?error:new TranslationError(error instanceof Error?error.message:'Translation is unavailable right now.');
+    const details={requestId,provider:failure.provider,code:failure.code,status:failure.status??null};
+    console.error('Translation failed',JSON.stringify({...details,textCount:texts.length,source,target:s.data.target,message:failure.message.slice(0,300)}));
+    const configProblem=failure.code==='TRANSLATION_NOT_CONFIGURED'||/api[_ -]?key|credential|not authorized|permission|forbidden|not configured/i.test(failure.message);
+    const message=configProblem?'Translation service is not configured correctly. Please try again later.':'Translation is temporarily unavailable. Please try again.';
+    res.status(503).json({error:message,details});
+   }
 });
 app.get('/api/voice-config',auth,(_req,res)=>res.json({provider:azureReady()?'azure':'device',voices:azureReady()?AZURE_VOICES.map(({id,name,language,locale,gender})=>({id,name,language,locale,gender,provider:'azure'})):[],message:azureReady()?'Expressive neural narration is ready.':'Add AZURE_SPEECH_KEY and AZURE_SPEECH_REGION to enable expressive neural narration.'}));
 app.post('/api/speak-expressive',auth,async(req,res)=>{
@@ -288,4 +327,4 @@ app.post('/api/admin/members',auth,admin,async(req,res)=>{const s=z.object({emai
 app.post('/api/admin/members/:id/reset-password',auth,admin,async(req,res)=>{const s=z.object({password:z.string().min(12)}).safeParse(req.body);if(!s.success)return fail(res,400,'Use a password of at least 12 characters.');try{await prisma.user.update({where:{id:pathParam(req.params.id)},data:{passwordHash:await argon2.hash(s.data.password)}});res.json({ok:true})}catch{return fail(res,404,'Member not found.')}});
 app.patch('/api/admin/members/:id',auth,admin,async(req,res)=>{const active=z.boolean().safeParse(req.body.active);if(!active.success)return fail(res,400,'Invalid account status.');if(req.params.id===currentUserId(req)&&!active.data)return fail(res,400,'You cannot disable your own admin account.');res.json(await prisma.user.update({where:{id:pathParam(req.params.id)},data:{active:active.data}}))});
 app.use((err:Error,_req:Request,res:Response,_next:NextFunction)=>{console.error(err);res.status(500).json({error:'Something went wrong. Please try again.'})});
-app.listen(PORT,()=>{console.log(`FOR YOU API listening on :${PORT}`);console.log(`Translation provider: ${process.env.GOOGLE_TRANSLATE_API_KEY?'Google Translate v2':process.env.LIBRETRANSLATE_URL?'LibreTranslate':existsSync(resolve(process.cwd(),'.venv/bin/python'))?'local NLLB model':'not configured'}`);console.log('Translation configuration:',JSON.stringify({googleConfigured:!!process.env.GOOGLE_TRANSLATE_API_KEY,libreConfigured:!!process.env.LIBRETRANSLATE_URL,localWorkerInstalled:existsSync(resolve(process.cwd(),'.venv/bin/python'))}));console.log(`Voice provider: ${azureReady()?'Azure neural narration':'device voices + macOS fallback'}`);if(process.env.GOOGLE_TRANSLATE_API_KEY||process.env.LIBRETRANSLATE_URL||!existsSync(resolve(process.cwd(),'.venv/bin/python')))return;setTimeout(()=>{try{getLocalTranslationWorker().stdin.write(`${JSON.stringify({id:0,warmup:true})}\n`)}catch(error){console.warn('Could not warm the local translator:',error)}},500)});
+if(process.env.NODE_ENV!=='test')app.listen(PORT,()=>{console.log(`FOR YOU API listening on :${PORT}`);console.log(`Translation provider: ${process.env.GOOGLE_TRANSLATE_API_KEY?'Google Translate v2':process.env.LIBRETRANSLATE_URL?'LibreTranslate':localWorkerInstalled()?'local NLLB model':'not configured'}`);console.log('Translation configuration:',JSON.stringify({googleConfigured:!!process.env.GOOGLE_TRANSLATE_API_KEY,libreConfigured:!!process.env.LIBRETRANSLATE_URL,localWorkerInstalled:localWorkerInstalled()}));console.log(`Voice provider: ${azureReady()?'Azure neural narration':'device voices + macOS fallback'}`)});

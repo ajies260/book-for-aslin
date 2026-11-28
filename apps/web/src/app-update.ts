@@ -1,5 +1,6 @@
 import {App} from '@capacitor/app';
 import {Capacitor,registerPlugin} from '@capacitor/core';
+import {Preferences} from '@capacitor/preferences';
 import {LocalNotifications} from '@capacitor/local-notifications';
 
 export type PublishedAppUpdate={versionCode:number;versionName:string;sha256:string;publishedAt?:string;mandatory?:boolean};
@@ -19,6 +20,10 @@ const NOTIFIED_KEY_PREFIX='foryou:update-notified:';
 
 function readStore(key:string){try{return typeof localStorage==='undefined'?null:localStorage.getItem(key)}catch{return null}}
 function writeStore(key:string,value:string){try{if(typeof localStorage!=='undefined')localStorage.setItem(key,value)}catch{}}
+const UPDATE_STORAGE_KEY='foryou:update-storage';
+function updateStoreSnapshot(){const values:Record<string,string>={};try{if(typeof localStorage!=='undefined')for(let index=0;index<localStorage.length;index++){const key=localStorage.key(index);if(key&&(key.startsWith('foryou:update')||key.startsWith('foryou:last')))values[key]=localStorage.getItem(key)||''}}catch{}return values}
+export async function hydrateUpdateStorage(){if(!Capacitor.isNativePlatform())return;try{const stored=await Preferences.get({key:UPDATE_STORAGE_KEY});if(!stored.value)return;const values=JSON.parse(stored.value) as Record<string,string>;for(const [key,value] of Object.entries(values))if(!readStore(key))writeStore(key,String(value))}catch{}}
+export async function persistUpdateStorage(){if(!Capacitor.isNativePlatform())return;try{await Preferences.set({key:UPDATE_STORAGE_KEY,value:JSON.stringify(updateStoreSnapshot())})}catch{}}
 function versionKey(info:{versionName:string;versionCode:number}){return `${info.versionName} (${info.versionCode})`}
 
 export function formatAppDateTime(value:string|number|Date|null|undefined){
