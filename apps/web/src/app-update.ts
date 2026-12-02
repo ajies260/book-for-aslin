@@ -6,6 +6,7 @@ import {LocalNotifications} from '@capacitor/local-notifications';
 export type PublishedAppUpdate={versionCode:number;versionName:string;sha256:string;publishedAt?:string;mandatory?:boolean};
 export type InstalledAppInfo={versionName:string;versionCode:number;lastUpdatedAt:string|null;source:'native'|'build';justUpdated:boolean};
 export type AppUpdateStatus={available:boolean;installedVersionCode:number;installed:InstalledAppInfo;release:PublishedAppUpdate};
+export type UpdateHistoryEntry={versionName:string;versionCode:number;date:string;result:'installed'|'failed'};
 
 type NativeUpdaterPlugin={
   getAppVersion():Promise<{versionCode:number;versionName:string}>;
@@ -17,6 +18,8 @@ const LAST_SEEN_KEY='foryou:lastSeenVersion';
 const LAST_UPDATED_KEY='foryou:lastUpdatedAt';
 const ANNOUNCED_KEY='foryou:update-announced';
 const NOTIFIED_KEY_PREFIX='foryou:update-notified:';
+const HISTORY_KEY='foryou:update-history';
+const HISTORY_LIMIT=5;
 
 function readStore(key:string){try{return typeof localStorage==='undefined'?null:localStorage.getItem(key)}catch{return null}}
 function writeStore(key:string,value:string){try{if(typeof localStorage!=='undefined')localStorage.setItem(key,value)}catch{}}
@@ -24,6 +27,34 @@ const UPDATE_STORAGE_KEY='foryou:update-storage';
 function updateStoreSnapshot(){const values:Record<string,string>={};try{if(typeof localStorage!=='undefined')for(let index=0;index<localStorage.length;index++){const key=localStorage.key(index);if(key&&(key.startsWith('foryou:update')||key.startsWith('foryou:last')))values[key]=localStorage.getItem(key)||''}}catch{}return values}
 export async function hydrateUpdateStorage(){if(!Capacitor.isNativePlatform())return;try{const stored=await Preferences.get({key:UPDATE_STORAGE_KEY});if(!stored.value)return;const values=JSON.parse(stored.value) as Record<string,string>;for(const [key,value] of Object.entries(values))if(!readStore(key))writeStore(key,String(value))}catch{}}
 export async function persistUpdateStorage(){if(!Capacitor.isNativePlatform())return;try{await Preferences.set({key:UPDATE_STORAGE_KEY,value:JSON.stringify(updateStoreSnapshot())})}catch{}}
+function parseUpdateHistory(value:string|null):UpdateHistoryEntry[]{
+  try{
+    const parsed=value?JSON.parse(value):[];
+    if(!Array.isArray(parsed))return [];
+    return parsed.filter((item):item is UpdateHistoryEntry=>!!item&&typeof item.versionName==='string'&&typeof item.versionCode==='number'&&typeof item.date==='string'&&(item.result==='installed'||item.result==='failed')).slice(0,HISTORY_LIMIT);
+  }catch{return []}
+}
+async function readUpdateHistory(){
+  let raw=readStore(HISTORY_KEY);
+  if(Capacitor.isNativePlatform()){
+    try{const stored=await Preferences.get({key:HISTORY_KEY});if(stored.value){raw=stored.value;writeStore(HISTORY_KEY,stored.value)}}catch{}
+  }
+  return parseUpdateHistory(raw);
+}
+async function writeUpdateHistory(history:UpdateHistoryEntry[]){
+  const value=JSON.stringify(history.slice(0,HISTORY_LIMIT));
+  writeStore(HISTORY_KEY,value);
+  if(Capacitor.isNativePlatform()){try{await Preferences.set({key:HISTORY_KEY,value})}catch{}}
+}
+export async function getUpdateHistory(){return readUpdateHistory()}
+export async function recordUpdateHistory(entry:UpdateHistoryEntry){
+  try{
+    const history=await readUpdateHistory();
+    const next=[entry,...history.filter(item=>!(item.versionCode===entry.versionCode&&item.result===entry.result))].slice(0,HISTORY_LIMIT);
+    await writeUpdateHistory(next);
+    return next;
+  }catch{return []}
+}
 function versionKey(info:{versionName:string;versionCode:number}){return `${info.versionName} (${info.versionCode})`}
 
 export function formatAppDateTime(value:string|number|Date|null|undefined){
@@ -81,6 +112,7 @@ export async function getInstalledAppInfo():Promise<InstalledAppInfo>{
     writeStore(LAST_SEEN_KEY,key);
     writeStore(LAST_UPDATED_KEY,lastUpdatedAt);
     info={...info,lastUpdatedAt,justUpdated:!!storedVersion};
+    await recordUpdateHistory({versionName:info.versionName,versionCode:info.versionCode,date:lastUpdatedAt,result:'installed'});
   }else if(!info.lastUpdatedAt&&storedUpdated){
     info={...info,lastUpdatedAt:storedUpdated};
   }else if(info.lastUpdatedAt){

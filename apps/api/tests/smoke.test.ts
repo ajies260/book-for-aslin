@@ -1,6 +1,7 @@
 import test,{after,before} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
+import {readFile} from 'node:fs/promises';
 import argon2 from 'argon2';
 
 process.env.NODE_ENV='test';
@@ -92,9 +93,11 @@ test('health endpoint reports service and database',async()=>{
 });
 
 test('app update endpoint returns published metadata',async()=>{
+ const latest=JSON.parse(await readFile(new URL('../data/updates/latest.json',import.meta.url),'utf8'));
  const response=await request('/api/app/update',{},false);
  assert.equal(response.status,200);
- assert.equal(response.body.versionCode,5);
+ assert.equal(response.body.versionCode,latest.versionCode);
+ assert.equal(response.body.versionName,latest.versionName);
  assert.ok(typeof response.body.sha256==='string'&&response.body.sha256.length>0);
 });
 
